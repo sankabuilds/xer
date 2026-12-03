@@ -10,7 +10,7 @@ _Xer_ is a simple CLI tool that you can use to download bookmarks from your soci
 | ----------- | ------ |
 | X (Twitter) | ✅     |
 | Instagram   | ✅     |
-| Reddit      | ⏳     |
+| Reddit      | ✅     |
 
 ### Installation
 
@@ -32,6 +32,7 @@ Usage: xer.exe [OPTIONS] <COMMAND>
 Commands:
   x     𝕏 - Download X/Twitter media
   gram  Instagram - Download Instagram media
+  redd  Reddit - Download Reddit media
   help  Print this message or the help of the given subcommand(s)
 
 Options:
