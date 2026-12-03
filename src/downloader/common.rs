@@ -49,8 +49,11 @@ pub enum CommonDownloaderError {
     #[error("FfmpegCli Error: {0}")]
     FfmpegCliError(String),
 
-    #[error("m3u8_rs Error: {0}")]
-    M3u8RsError(String),
+    #[error("Ffmpeg command exited with an error code: {0}")]
+    FfmpegTerminationError(String),
+
+    #[error("Masterplaylist Error: {0}")]
+    MasterPlaylistError(#[from] MasterPlaylistError),
 }
 
 enum State<'a, 'b> {
@@ -299,10 +302,7 @@ async fn fetch_file(
             debug!("Sending a range request");
             let res = client
                 .get(file_url)
-                .header(
-                    RANGE,
-                    HeaderValue::from_str(&format!("bytes={}-", length)).unwrap(),
-                )
+                .header(RANGE, HeaderValue::from_str(&format!("bytes={}-", length))?)
                 .send()
                 .await?;
 
@@ -383,6 +383,21 @@ async fn get_partial_file(
     Ok(file)
 }
 
+#[derive(Error, Debug)]
+pub enum MasterPlaylistError {
+    #[error("Masterplaylist doesn't contain any variants")]
+    NoVariantsError,
+
+    #[error("m3u8_rs Error: {0}")]
+    M3u8RsError(String),
+
+    #[error("No matching audio playlist with the specified id")]
+    NoMatchingAudioPlaylist,
+
+    #[error("Other MasterPlaylistError: {0}")]
+    OtherError(String),
+}
+
 struct AudioVideo {
     video_url: String,
     audio_url: Option<String>,
@@ -398,7 +413,7 @@ async fn get_audio_video_from_master_playlist(
     info!("Parsing Master Playlist");
     let (_, mut mp) = parse_master_playlist(master_playlist.as_bytes()).map_err(|err| {
         error!(%err, "Master Playlist parsing failed");
-        CommonDownloaderError::M3u8RsError(format!("Master Playlist parsing failed: {err}"))
+        MasterPlaylistError::M3u8RsError(format!("Master Playlist parsing failed: {err}"))
     })?;
 
     mp.variants.sort_by_key(|v| v.bandwidth);
@@ -410,16 +425,21 @@ async fn get_audio_video_from_master_playlist(
         uri: best_video_media_playlist_uri,
         audio: audio_id,
         ..
-    } = mp.variants.last().unwrap();
+    } = mp
+        .variants
+        .last()
+        .ok_or(MasterPlaylistError::NoVariantsError)?;
 
     if let Some(id) = audio_id {
         let best_audio_media_playlist_uri = audio_streams
             .iter()
             .find(|v| &v.group_id == id)
-            .unwrap()
+            .ok_or(MasterPlaylistError::NoMatchingAudioPlaylist)?
             .uri
             .as_ref()
-            .unwrap();
+            .ok_or(MasterPlaylistError::OtherError(
+                "`uri` field is absent in the AlternativeMedia".to_owned(),
+            ))?;
 
         let (audio_url, video_url) = {
             if best_video_media_playlist_uri.contains("CMAF") {
@@ -615,9 +635,11 @@ async fn muxx(
         let output = ffmpeg.process.wait_with_output()?;
 
         if !output.status.success() {
-            let _stderr = String::from_utf8_lossy(&output.stderr);
-            // TODO
-            panic!("FFMPEG command failed");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+
+            return Err(CommonDownloaderError::FfmpegTerminationError(
+                stderr.to_string(),
+            ));
         }
     } else {
         debug!("Video only");
@@ -634,9 +656,11 @@ async fn muxx(
         let output = ffmpeg.process.wait_with_output()?;
 
         if !output.status.success() {
-            let _stderr = String::from_utf8_lossy(&output.stderr);
-            // TODO
-            panic!("FFMPEG command failed");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+
+            return Err(CommonDownloaderError::FfmpegTerminationError(
+                stderr.to_string(),
+            ));
         }
     }
 
