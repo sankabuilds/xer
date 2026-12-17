@@ -1,12 +1,18 @@
 #![allow(dead_code)]
 
 use indicatif::MultiProgress;
-use reqwest::{StatusCode, Url};
+use regex::Regex;
+use reqwest::{RequestBuilder, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{fmt::Display, str::FromStr, sync::Arc};
+use std::{
+    collections::HashMap,
+    fmt::Display,
+    str::FromStr,
+    sync::{Arc, LazyLock},
+};
 use thiserror::Error;
-use tracing::info;
+use tracing::{debug, error, info, instrument};
 
 use crate::{
     cookie::instagram::{get_jar, new_loaded_client},
@@ -242,9 +248,10 @@ impl Video {
 }
 
 pub enum ViewType {
-    Bookmarks,
+    Bookmarks { collection_ids: Option<Vec<u64>> },
 }
 
+#[derive(Debug)]
 pub struct Instagram {
     client: reqwest::Client,
 }
@@ -272,8 +279,113 @@ impl Site for Instagram {
             .unwrap_or(Limit::All);
 
         match t {
-            ViewType::Bookmarks => self.get_bookmarks(&slide_limit).await,
+            ViewType::Bookmarks {
+                collection_ids: collection_id,
+            } => self.get_bookmarks(&slide_limit, collection_id).await,
         }
+    }
+}
+
+#[instrument(skip(req))]
+fn set_lame_headers(req: RequestBuilder) -> RequestBuilder {
+    debug!("Setting lame headers!");
+
+    req.header("X-Ig-App-Id", "936619743392459")
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36").header("Sec-Fetch-Site", "same-origin")
+}
+
+static RE_DTSG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\["DTSGInitData"\S*\"token":"(\S+)","async"#).expect("invalid DTSG regex")
+});
+
+#[derive(Deserialize)]
+pub struct Collection {
+    collection_name: String,
+    collection_id: String,
+}
+
+impl Display for Collection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} - ({})", self.collection_name, self.collection_id)
+    }
+}
+
+impl Instagram {
+    #[instrument(skip(self))]
+    async fn get_dtsg(&self) -> Result<String, InstagramError> {
+        let req = self.client.get(INSTAGRAM.to_owned());
+        let req = set_lame_headers(req);
+
+        debug!("Sending request");
+        let res = req.send().await?;
+
+        debug!("Reading response body");
+        let html_body = res.text().await?;
+
+        // tokio::fs::write("./dtsg.html", &html_body).await.unwrap();
+
+        debug!("Running regex capture");
+        let caps = RE_DTSG.captures(&html_body).ok_or_else(|| {
+            error!("no match is found");
+            InstagramError::UnexpectedResponse(
+                "Couldn't find 'dtsg' in the response body".to_owned(),
+            )
+        })?;
+
+        let dtsg = caps
+            .get(1)
+            .expect("at least a single match should be here")
+            .to_owned()
+            .as_str()
+            .to_owned();
+        debug!(dtsg, "DTSG extracted");
+
+        Ok(dtsg)
+    }
+
+    #[instrument(skip(self))]
+    pub async fn get_collections(&self) -> Result<Option<Vec<Collection>>, InstagramError> {
+        let mut body = HashMap::new();
+        body.insert("doc_id", "27584326974521636");
+        body.insert("variables", r#"{"collection_types":["MEDIA"]}"#);
+
+        debug!("Getting dtsg");
+        let dtsg = self.get_dtsg().await?;
+        body.insert("fb_dtsg", &dtsg);
+
+        let req = self.client.post(INSTAGRAM.to_owned() + "/api/graphql");
+        debug!("Setting lame_headers");
+        let req = set_lame_headers(req).form(&body);
+
+        debug!("Sending request");
+        let res = req.send().await?;
+
+        debug!("Reading response body");
+        let res = res.text().await?;
+
+        // tokio::fs::write("./collections.json", &res).await.unwrap();
+        debug!("Deserializing json response body");
+        let res = serde_json::Value::from_str(&res)?;
+
+        let edges = res["data"]["viewer"]["collections_unified_with_auto_collections"]["edges"]
+            .as_array()
+            .ok_or_else(|| {
+                InstagramError::UnexpectedResponse(
+                    "field `edges` of the field `collections_unified_with_auto_collections` is not an array"
+                        .to_owned(),
+                )
+            })?;
+
+        let mut collections = Vec::new();
+        for c in edges {
+            let node = c["node"].clone();
+
+            let c = serde_json::from_value::<Collection>(node)?;
+
+            collections.push(c);
+        }
+
+        Ok(Some(collections))
     }
 }
 
@@ -409,7 +521,11 @@ enum Limit {
 }
 
 impl Instagram {
-    async fn get_bookmarks(&self, limit: &Limit) -> Result<Vec<Slide>, InstagramError> {
+    async fn get_bookmarks(
+        &self,
+        limit: &Limit,
+        collection_ids: Option<Vec<u64>>,
+    ) -> Result<Vec<Slide>, InstagramError> {
         info!("Getting bookmarks!");
         let mut slide_list: Vec<Slide> = Vec::new();
         let mut next_max_id: Option<String> = None;
@@ -424,11 +540,10 @@ impl Instagram {
                 }
             }
 
-            let mut req = self
-            .client
-            .get(INSTAGRAM.to_owned() + "/api/v1/feed/saved/posts/")
-            .header("X-Ig-App-Id", "936619743392459")
-            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36").header("Sec-Fetch-Site", "same-origin");
+            let req = self
+                .client
+                .get(INSTAGRAM.to_owned() + "/api/v1/feed/saved/posts/");
+            let mut req = set_lame_headers(req);
 
             if let Some(next_id) = next_max_id {
                 req = req.query(&[("max_id", next_id)]);
@@ -471,6 +586,23 @@ impl Instagram {
                 let p_pk = item["media"]["pk"].as_u64().ok_or_else(|| {
                     InstagramError::UnexpectedResponse("could not find `pk` in the item".to_owned())
                 })?;
+
+                // filtering
+                if let Some(c_ids) = &collection_ids {
+                    // skips the post if it's not in given collection(s)
+
+                    let saved_collection_ids = serde_json::from_value::<Vec<String>>(
+                        item["media"]["saved_collection_ids"].clone(),
+                    )?;
+
+                    let matches = saved_collection_ids
+                        .iter()
+                        .any(|id| id.parse::<u64>().is_ok_and(|id| c_ids.contains(&id)));
+
+                    if !matches {
+                        continue;
+                    }
+                }
 
                 match item_type {
                     ProductType::Clips => {

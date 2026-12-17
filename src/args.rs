@@ -69,6 +69,14 @@ pub struct InstagramBookmarksArgs {
     #[arg(short, long, default_value_t = false)]
     pub all: bool,
 
+    /// List collections
+    #[arg(long = "lc", default_value_t = false)]
+    pub list_collections: bool,
+
+    /// Download only from specific collection(s)
+    #[arg(short, long, value_name = "COLLECTION ID", num_args = 1..)]
+    pub collection_id: Option<Vec<u64>>,
+
     /// Download bookmarks with a limit
     #[arg(short, long, default_value_t = 100)]
     pub limit: u32,
