@@ -284,7 +284,7 @@ impl Reddit {
 
             info!(url = d_url, "Requesting page");
 
-            let req = self.client.get(d_url).header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36");
+            let req = self.client.get(d_url).header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36").header("sec-fetch-mode", "navigate").header("sec-fetch-dest", "document").header("sec-fetch-site", "none");
 
             let res = req.send().await?;
 

@@ -100,6 +100,9 @@ impl DownloaderOptions {
     ///  
     /// default `thread_count` is 4
     pub async fn download(&self, jobs: Vec<Slide>, thread_count: Option<u8>) -> u64 {
+        if jobs.is_empty() {
+            return 0;
+        }
         let failed_job_count = Arc::new(AtomicU64::new(0));
         let m = MultiProgress::new();
         let tc = thread_count.unwrap_or(4) as usize;

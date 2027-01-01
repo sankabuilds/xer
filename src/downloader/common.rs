@@ -1,12 +1,11 @@
 use colored::Colorize;
-use ffmpeg_cli::{FfmpegBuilder, File, Parameter};
 use indicatif::style::TemplateError;
 use indicatif::{MultiProgress, ProgressBar, ProgressState, ProgressStyle};
 use m3u8_rs::{VariantStream, parse_master_playlist};
 use reqwest::header::{HeaderValue, InvalidHeaderValue, RANGE};
 use reqwest::{Client, StatusCode};
 use std::io::Write;
-use std::process::Stdio;
+use std::path::PathBuf;
 use std::{fs, io};
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
@@ -46,11 +45,11 @@ pub enum CommonDownloaderError {
         url: String,
     },
 
-    #[error("FfmpegCli Error: {0}")]
-    FfmpegCliError(String),
+    #[error("MP4 remux failed: {0:#}")]
+    Remux(#[source] anyhow::Error),
 
-    #[error("Ffmpeg command exited with an error code: {0}")]
-    FfmpegTerminationError(String),
+    #[error("Remux task failed: {0}")]
+    RemuxTask(#[from] tokio::task::JoinError),
 
     #[error("Masterplaylist Error: {0}")]
     MasterPlaylistError(#[from] MasterPlaylistError),
@@ -563,9 +562,7 @@ pub async fn request_hls(
             debug!(audio_path = audio_path, "Audio already exists");
         }
 
-        // muxxing
-        info!(Audio = audio_path, Video = video_path, "Muxing");
-        muxx(Some(&audio_path), &video_path, &path).await?;
+        remux(&video_path, Some(&audio_path), &path).await?;
         debug!(
             audio_path = audio_path,
             video_path = video_path,
@@ -600,8 +597,7 @@ pub async fn request_hls(
             debug!(video_path = video_path, "Video already exists");
         }
 
-        debug!(video_path = video_path, "Muxing a video only file"); //wait, what?
-        muxx(None, &video_path, &path).await?;
+        remux(&video_path, None, &path).await?;
         debug!(video_path = video_path, "Removing temporary video file");
         tokio::fs::remove_file(video_path).await?;
 
@@ -616,53 +612,16 @@ pub async fn request_hls(
 }
 
 #[instrument]
-async fn muxx(
-    a_path: Option<&str>,
-    v_path: &str,
-    final_path: &str,
+async fn remux(
+    video: &str,
+    audio: Option<&str>,
+    output: &str,
 ) -> Result<(), CommonDownloaderError> {
-    if let Some(a_path) = a_path {
-        let ffmpeg = FfmpegBuilder::new()
-            .stderr(Stdio::piped())
-            .option(Parameter::Single("y"))
-            .input(File::new(v_path))
-            .input(File::new(a_path))
-            .output(File::new(final_path).option(Parameter::KeyValue("c", "copy")))
-            .run()
-            .await
-            .map_err(|err| CommonDownloaderError::FfmpegCliError(err.to_string()))?;
-
-        let output = ffmpeg.process.wait_with_output()?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-
-            return Err(CommonDownloaderError::FfmpegTerminationError(
-                stderr.to_string(),
-            ));
-        }
-    } else {
-        debug!("Video only");
-
-        let ffmpeg = FfmpegBuilder::new()
-            .stderr(Stdio::piped())
-            .option(Parameter::Single("y"))
-            .input(File::new(v_path))
-            .output(File::new(final_path).option(Parameter::KeyValue("c", "copy")))
-            .run()
-            .await
-            .map_err(|err| CommonDownloaderError::FfmpegCliError(err.to_string()))?;
-
-        let output = ffmpeg.process.wait_with_output()?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-
-            return Err(CommonDownloaderError::FfmpegTerminationError(
-                stderr.to_string(),
-            ));
-        }
-    }
-
-    Ok(())
+    info!("Remuxing downloaded tracks into MP4");
+    let video = PathBuf::from(video);
+    let audio = audio.map(PathBuf::from);
+    let output = PathBuf::from(output);
+    tokio::task::spawn_blocking(move || remuxr::remux_noclobber(video, audio.as_deref(), output))
+        .await?
+        .map_err(CommonDownloaderError::Remux)
 }
